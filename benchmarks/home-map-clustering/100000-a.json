@@ -1,0 +1,30 @@
+{
+  "http_req_duration": {
+    "p(95)": 6092.407399999999,
+    "p(99)": 6184.71824,
+    "count": 523,
+    "avg": 5415.485313575519,
+    "min": 868.076,
+    "med": 5629.188,
+    "max": 6281.307
+  },
+  "http_req_failed": {
+    "passes": 143,
+    "fails": 380,
+    "thresholds": {
+      "rate==0": true
+    },
+    "value": 0.2734225621414914
+  },
+  "http_reqs": {
+    "count": 523,
+    "rate": 4.167703645256094
+  },
+  "dropped_iterations": {
+    "count": 678,
+    "rate": 5.402873941651304,
+    "thresholds": {
+      "count==0": true
+    }
+  }
+}

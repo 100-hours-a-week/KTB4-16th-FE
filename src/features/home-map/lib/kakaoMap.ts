@@ -53,6 +53,7 @@ export type KakaoLatLngBounds = {
 
 export type KakaoMap = {
   getBounds: () => KakaoLatLngBounds;
+  getLevel: () => number;
   getCenter: () => KakaoLatLng;
   setCenter: (center: KakaoLatLng) => void;
   relayout: () => void;
