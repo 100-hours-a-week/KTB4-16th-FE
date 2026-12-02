@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { type ReactNode, useState } from 'react';
 import userEvent from '@testing-library/user-event';
 import {
@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => {
   const observe = vi.fn();
   const disconnect = vi.fn();
   const relayout = vi.fn();
+  let level = 5;
   let bounds = { swLat: 37, swLng: 127, neLat: 38, neLng: 128 };
   let currentCenter = { getLat: () => 37.2, getLng: () => 127.1 };
   const setCenter = vi.fn();
@@ -50,6 +51,12 @@ const mocks = vi.hoisted(() => {
     observe,
     disconnect,
     relayout,
+    get level() {
+      return level;
+    },
+    changeLevel(nextLevel: number) {
+      level = nextLevel;
+    },
     get bounds() {
       return bounds;
     },
@@ -68,6 +75,7 @@ const mocks = vi.hoisted(() => {
     getMyMarkers: vi.fn(),
     getMyPlaceRecords: vi.fn(),
     getPopularMarkers: vi.fn(),
+    getPopularClusters: vi.fn(),
     getPopularTracks: vi.fn(),
     fetchAuthenticatedJson: vi.fn(),
     addListener,
@@ -85,6 +93,7 @@ const mocks = vi.hoisted(() => {
       listeners = new Map<object, Map<string, Listener>>();
       maps.splice(0);
       resizeCallbacks.splice(0);
+      level = 5;
       bounds = { swLat: 37, swLng: 127, neLat: 38, neLng: 128 };
       relayout.mockReset();
       currentCenter = { getLat: () => 37.2, getLng: () => 127.1 };
@@ -121,7 +130,10 @@ vi.mock('../../../entities/session/model/useSession', () => ({
 }));
 vi.mock('../api/getMyMarkers', () => ({ getMyMarkers: mocks.getMyMarkers }));
 vi.mock('../api/getMyPlaceRecords', () => ({ getMyPlaceRecords: mocks.getMyPlaceRecords }));
-vi.mock('../api/getPopularMarkers', () => ({ getPopularMarkers: mocks.getPopularMarkers }));
+vi.mock('../api/getPopularMarkers', () => ({
+  getPopularMarkers: mocks.getPopularMarkers,
+  getPopularClusters: mocks.getPopularClusters,
+}));
 vi.mock('../api/getPopularTracks', () => ({ getPopularTracks: mocks.getPopularTracks }));
 vi.mock('../../../shared/config/env', () => ({
   env: { apiBaseUrl: '/api', kakaoMapAppKey: 'test' },
@@ -147,6 +159,7 @@ vi.mock('../lib/kakaoMap', () => {
     }
   }
 
+  const mapContainers = new WeakMap<object, HTMLElement>();
   const event = {
     addListener: mocks.addListener,
     removeListener: vi.fn(),
@@ -180,6 +193,7 @@ vi.mock('../lib/kakaoMap', () => {
           constructor(_container: HTMLElement, options: Record<string, unknown>) {
             mocks.mapOptions.push(options);
             mocks.maps.push(this);
+            mapContainers.set(this, _container);
           }
 
           getBounds() {
@@ -195,6 +209,10 @@ vi.mock('../lib/kakaoMap', () => {
             };
           }
 
+          getLevel() {
+            return mocks.level;
+          }
+
           getCenter() {
             return mocks.currentCenter;
           }
@@ -203,7 +221,14 @@ vi.mock('../lib/kakaoMap', () => {
         },
         Marker,
         CustomOverlay: class {
-          setMap = vi.fn();
+          private wrapper?: HTMLElement;
+          setMap = vi.fn((map: object | null) => {
+            if (map && this.wrapper) {
+              mapContainers.get(map)?.append(this.wrapper);
+            } else {
+              this.wrapper?.remove();
+            }
+          });
           setZIndex = vi.fn();
           setPosition = mocks.setOverlayPosition;
 
@@ -213,6 +238,10 @@ vi.mock('../lib/kakaoMap', () => {
               const wrapper = document.createElement('div');
               wrapper.append(options.content);
               mocks.customOverlayContainers.push(wrapper);
+              this.wrapper = wrapper;
+              if (typeof options.map === 'object' && options.map !== null) {
+                mapContainers.get(options.map)?.append(wrapper);
+              }
             }
           }
         },
@@ -244,6 +273,7 @@ const popularMarkers = [
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv('VITE_MAP_SERVER_CLUSTERING', 'false');
   mocks.reset();
   vi.stubGlobal(
     'ResizeObserver',
@@ -886,6 +916,170 @@ describe('HomeMap mode history state', () => {
 
     expect(screen.getByRole('button', { name: '🔒 내 자물쇠 보기' })).toHaveClass('is-active');
     expect(screen.getByRole('button', { name: '🔥 인기 자물쇠' })).not.toHaveClass('is-active');
+  });
+});
+
+describe('HomeMap server clusters', () => {
+  const cluster = {
+    row: 4,
+    column: 2,
+    latitude: 37.2,
+    longitude: 127.1,
+    placeCount: 4,
+    recordsCount: 12,
+  };
+
+  it('uses the original marker path for wide views when server clustering is disabled', async () => {
+    mocks.changeLevel(14);
+    renderHomeMap();
+
+    await waitFor(() => expect(mocks.markers).toHaveLength(2));
+    expect(mocks.getPopularClusters).not.toHaveBeenCalled();
+    expect(mocks.clusterers[0].addMarkers).toHaveBeenCalledOnce();
+  });
+
+  it('draws one pin per server cell and searches the bounds that produced a clicked pin', async () => {
+    vi.stubEnv('VITE_MAP_SERVER_CLUSTERING', 'true');
+    mocks.changeLevel(15);
+    mocks.getPopularClusters.mockResolvedValueOnce([cluster]);
+    renderHomeMap();
+
+    const pin = await screen.findByRole('button', { name: '장소 4곳, 자물쇠 12개' });
+    expect(pin).toHaveTextContent('4');
+    expect(mocks.getPopularClusters).toHaveBeenCalledWith(
+      { swLat: 37, swLng: 127, neLat: 38, neLng: 128 },
+      14,
+      expect.any(AbortSignal),
+    );
+    expect(mocks.getPopularMarkers).not.toHaveBeenCalled();
+    expect(mocks.clusterers[0].addMarkers).not.toHaveBeenCalled();
+
+    // A resize may expose new bounds before the next cell response reaches the map.
+    mocks.changeBounds({ swLat: 37.1, swLng: 127.1, neLat: 38.1, neLng: 128.1 });
+    fireEvent.click(pin);
+
+    expect(await screen.findByText('선택한 장소 4곳')).toBeInTheDocument();
+    expect(await screen.findByText('밤편지')).toBeInTheDocument();
+    expect(mocks.getPopularTracks).toHaveBeenCalledWith(
+      { swLat: 37, swLng: 127, neLat: 38, neLng: 128, clusterLevel: 14, row: 4, column: 2 },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('lets a pointer choose the covered cell where nearby pins overlap', async () => {
+    vi.stubEnv('VITE_MAP_SERVER_CLUSTERING', 'true');
+    mocks.changeLevel(7);
+    mocks.getPopularClusters.mockResolvedValueOnce([
+      cluster,
+      { ...cluster, column: 3, longitude: 127.11, placeCount: 2, recordsCount: 5 },
+      { ...cluster, column: 4, longitude: 127.2, placeCount: 6, recordsCount: 7 },
+    ]);
+    renderHomeMap();
+    const coveredPin = await screen.findByRole('button', { name: '장소 4곳, 자물쇠 12개' });
+    const visiblePin = screen.getByRole('button', { name: '장소 2곳, 자물쇠 5개' });
+    const farPin = screen.getByRole('button', { name: '장소 6곳, 자물쇠 7개' });
+    vi.spyOn(coveredPin, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 40, 42, 52));
+    vi.spyOn(visiblePin, 'getBoundingClientRect').mockReturnValue(new DOMRect(36, 40, 42, 52));
+    vi.spyOn(farPin, 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 40, 42, 52));
+
+    fireEvent.click(visiblePin, { detail: 1 });
+
+    const picker = await screen.findByRole('region', { name: '겹친 지도 핀' });
+    const coveredOption = within(picker).getByRole('button', {
+      name: '왼쪽 · 장소 4곳, 자물쇠 12개',
+    });
+    expect(
+      within(picker).getByRole('button', { name: '누른 핀 · 장소 2곳, 자물쇠 5개' }),
+    ).toBeInTheDocument();
+    expect(within(picker).queryByRole('button', { name: /장소 6곳/ })).not.toBeInTheDocument();
+    expect(mocks.getPopularTracks).not.toHaveBeenCalled();
+
+    fireEvent.click(coveredOption);
+
+    const sheet = await screen.findByRole('region', { name: '선택 영역 인기 음악' });
+    expect(sheet).toHaveTextContent('선택한 장소 4곳');
+    expect(await within(sheet).findByText('밤편지')).toBeInTheDocument();
+    expect(mocks.getPopularTracks).toHaveBeenCalledWith(
+      { swLat: 37, swLng: 127, neLat: 38, neLng: 128, clusterLevel: 7, row: 4, column: 2 },
+      expect.any(AbortSignal),
+    );
+
+    fireEvent.click(within(sheet).getByRole('button', { name: '인기 음악 목록 닫기' }));
+    fireEvent.transitionEnd(sheet, { propertyName: 'transform' });
+    expect(visiblePin).toHaveFocus();
+  });
+
+  it('opens the focused cell with Enter and returns focus to its pin when the sheet exits', async () => {
+    const user = userEvent.setup();
+    vi.stubEnv('VITE_MAP_SERVER_CLUSTERING', 'true');
+    mocks.changeLevel(7);
+    mocks.getPopularClusters.mockResolvedValueOnce([
+      cluster,
+      { ...cluster, column: 3, longitude: 127.11, placeCount: 2, recordsCount: 5 },
+    ]);
+    renderHomeMap();
+    const pin = await screen.findByRole('button', { name: '장소 4곳, 자물쇠 12개' });
+    const adjacentPin = screen.getByRole('button', { name: '장소 2곳, 자물쇠 5개' });
+    vi.spyOn(pin, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 40, 42, 52));
+    vi.spyOn(adjacentPin, 'getBoundingClientRect').mockReturnValue(new DOMRect(21, 40, 42, 52));
+    pin.focus();
+
+    await user.keyboard('{Enter}');
+
+    const sheet = await screen.findByRole('region', { name: '선택 영역 인기 음악' });
+    const close = within(sheet).getByRole('button', { name: '인기 음악 목록 닫기' });
+    expect(close).toHaveFocus();
+    expect(mocks.getPopularTracks).toHaveBeenCalledWith(
+      { swLat: 37, swLng: 127, neLat: 38, neLng: 128, clusterLevel: 7, row: 4, column: 2 },
+      expect.any(AbortSignal),
+    );
+
+    await user.keyboard('{Escape}');
+    fireEvent.transitionEnd(sheet, { propertyName: 'transform' });
+    expect(pin).toHaveFocus();
+  });
+
+  it('returns focus to the mode control if the invoking pin has left the map', async () => {
+    vi.stubEnv('VITE_MAP_SERVER_CLUSTERING', 'true');
+    mocks.changeLevel(7);
+    mocks.getPopularClusters.mockResolvedValueOnce([cluster]).mockResolvedValueOnce([]);
+    renderHomeMap();
+    const pin = await screen.findByRole('button', { name: '장소 4곳, 자물쇠 12개' });
+    fireEvent.click(pin);
+    const sheet = await screen.findByRole('region', { name: '선택 영역 인기 음악' });
+
+    act(() => mocks.triggerIdle());
+    fireEvent.transitionEnd(sheet, { propertyName: 'transform' });
+
+    expect(pin).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '🔥 인기 자물쇠' })).toHaveFocus();
+  });
+
+  it('replaces server pins with place pins when zooming in and ignores an older wide response', async () => {
+    vi.stubEnv('VITE_MAP_SERVER_CLUSTERING', 'true');
+    mocks.changeLevel(7);
+    mocks.getPopularClusters.mockResolvedValueOnce([cluster]);
+    renderHomeMap();
+    const firstPin = await screen.findByRole('button', { name: '장소 4곳, 자물쇠 12개' });
+
+    let resolveOlder: (clusters: (typeof cluster)[]) => void = () => undefined;
+    mocks.getPopularClusters.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOlder = resolve;
+        }),
+    );
+    act(() => mocks.triggerIdle());
+    const olderSignal = mocks.getPopularClusters.mock.calls[1][2];
+    expect(firstPin).not.toBeInTheDocument();
+    mocks.changeLevel(6);
+    act(() => mocks.triggerIdle());
+
+    await waitFor(() => expect(mocks.markers).toHaveLength(2));
+    expect(olderSignal.aborted).toBe(true);
+    await act(async () => resolveOlder([cluster]));
+    expect(screen.queryByRole('button', { name: '장소 4곳, 자물쇠 12개' })).not.toBeInTheDocument();
+    expect(mocks.clusterers[0].addMarkers).toHaveBeenCalledWith(mocks.markers);
   });
 });
 
