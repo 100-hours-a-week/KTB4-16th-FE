@@ -3,7 +3,11 @@ import { useLocation, useNavigate } from 'react-router';
 
 import { getMyMarkers } from '../api/getMyMarkers';
 import { getMyPlaceRecords, type MyPlaceRecord } from '../api/getMyPlaceRecords';
-import { getPopularMarkers } from '../api/getPopularMarkers';
+import {
+  getPopularClusters,
+  getPopularMarkers,
+  type PopularClusterCell,
+} from '../api/getPopularMarkers';
 import { getPopularTracks, type PopularTracksResult } from '../api/getPopularTracks';
 import { useSession } from '../../../entities/session/model/useSession';
 import { env } from '../../../shared/config/env';
@@ -44,10 +48,24 @@ type HomeMapProps = {
   onCurrentLocationResolved?: (location: MapCenter | null) => void;
 };
 
-type PendingMapSheet = {
-  mapMode: MapMode;
-  placeIds: number[];
+type PopularClusterSelection = { cell: PopularClusterCell; placeCount: number };
+type PopularTracksSelection = { placeIds: number[] } | PopularClusterSelection;
+type PopularClusterChoice = { label: string; selection: PopularClusterSelection };
+type PopularMapSelection = PopularTracksSelection | { choices: PopularClusterChoice[] };
+
+type ServerClusterPin = {
+  overlay: KakaoCustomOverlay;
+  button: HTMLButtonElement;
+  label: string;
+  selection: PopularClusterSelection;
 };
+
+type PendingMapSheet =
+  | { mapMode: 'mine'; placeIds: number[] }
+  | { mapMode: 'popular'; selection: PopularMapSelection; invokingButton?: HTMLButtonElement };
+
+const MIN_SERVER_CLUSTER_LEVEL = 7;
+const MAX_SERVER_CLUSTER_LEVEL = 14;
 
 /** 위치 버튼과 권한 안내에서 글꼴에 영향받지 않는 중앙 정렬 아이콘을 표시한다. */
 function CurrentLocationIcon() {
@@ -220,6 +238,32 @@ function createClusterPinBackground() {
   return `url("${source}") center / contain no-repeat`;
 }
 
+/** 누른 핀과 겹치는 클릭 영역을 찾고, 선택 목록에 지도상 방향을 표시한다. */
+function getOverlappingClusterChoices(clicked: ServerClusterPin, pins: ServerClusterPin[]) {
+  const anchor = clicked.button.getBoundingClientRect();
+  const choices: PopularClusterChoice[] = [];
+
+  for (const pin of pins) {
+    if (pin === clicked || !pin.button.isConnected) continue;
+    const rect = pin.button.getBoundingClientRect();
+    if (
+      Math.max(anchor.left, rect.left) >= Math.min(anchor.right, rect.right) ||
+      Math.max(anchor.top, rect.top) >= Math.min(anchor.bottom, rect.bottom)
+    ) {
+      continue;
+    }
+    const vertical = rect.top < anchor.top ? '위' : rect.top > anchor.top ? '아래' : '';
+    const horizontal = rect.left < anchor.left ? '왼쪽' : rect.left > anchor.left ? '오른쪽' : '';
+    const direction = [vertical, horizontal].filter(Boolean).join(' ') || '같은 위치';
+    choices.push({ label: `${direction} · ${pin.label}`, selection: pin.selection });
+  }
+
+  if (choices.length > 0) {
+    choices.unshift({ label: `누른 핀 · ${clicked.label}`, selection: clicked.selection });
+  }
+  return choices;
+}
+
 /** 홈의 지도 표시 기반과 목업의 지도 모드 선택 UI를 제공한다. */
 export function HomeMap({
   children,
@@ -247,7 +291,10 @@ export function HomeMap({
   const refreshMarkersRef = useRef<(() => void) | null>(null);
   const openMyLocksSheetRef = useRef<(placeIds: number[]) => void>(() => undefined);
   const closeMyLocksSheetRef = useRef<() => void>(() => undefined);
-  const openPopularTracksSheetRef = useRef<(placeIds: number[]) => void>(() => undefined);
+  const openPopularTracksSheetRef = useRef<
+    (selection: PopularMapSelection, invokingButton?: HTMLButtonElement) => void
+  >(() => undefined);
+  const popularTracksInvokerRef = useRef<HTMLButtonElement | null>(null);
   const closePopularTracksSheetRef = useRef<() => void>(() => undefined);
   const pendingMapSheetRef = useRef<PendingMapSheet | null>(null);
   const clearMapSelectionRef = useRef<() => void>(() => undefined);
@@ -272,7 +319,9 @@ export function HomeMap({
   const [isMyLocksSheetOpen, setIsMyLocksSheetOpen] = useState(false);
   const [isMyLocksSheetVisible, setIsMyLocksSheetVisible] = useState(false);
   const [isLoadingNextPage, setIsLoadingNextPage] = useState(false);
-  const [selectedPopularPlaceIds, setSelectedPopularPlaceIds] = useState<number[]>([]);
+  const [popularTracksSelection, setPopularTracksSelection] = useState<PopularMapSelection | null>(
+    null,
+  );
   const [popularTracksResult, setPopularTracksResult] = useState<PopularTracksResult | null>(null);
   const [popularTracksLoadState, setPopularTracksLoadState] =
     useState<PopularTracksLoadState>('loading');
@@ -376,8 +425,8 @@ export function HomeMap({
     setIsLoadingNextPage(false);
   }, []);
 
-  /** 선택한 Place들의 최근 7일 인기 음악을 최신 요청만 반영해 조회한다. */
-  const loadPopularTracks = useCallback(async (placeIds: number[]) => {
+  /** 장소 목록이나 격자의 최근 7일 인기 음악을 최신 요청만 반영해 조회한다. */
+  const loadPopularTracks = useCallback(async (selection: PopularTracksSelection) => {
     popularTracksRequestControllerRef.current?.abort();
     const requestController = new AbortController();
     const requestId = popularTracksRequestIdRef.current + 1;
@@ -387,7 +436,10 @@ export function HomeMap({
     setPopularTracksLoadState('loading');
 
     try {
-      const result = await getPopularTracks(placeIds, requestController.signal);
+      const result = await getPopularTracks(
+        'cell' in selection ? selection.cell : selection.placeIds,
+        requestController.signal,
+      );
       if (requestController.signal.aborted || requestId !== popularTracksRequestIdRef.current) {
         return;
       }
@@ -405,29 +457,43 @@ export function HomeMap({
     }
   }, []);
 
-  /** 인기 Marker 또는 Cluster가 선택한 Place IDs로 음악 집계 sheet를 연다. */
-  const openPopularTracksSheet = useCallback(
-    (placeIds: number[]) => {
-      const uniquePlaceIds = [...new Set(placeIds)];
+  /** 기존 인기 음악 요청을 취소하고 뒤늦은 응답이 선택 목록을 덮지 못하게 한다. */
+  const cancelPopularTracksRequest = useCallback(() => {
+    popularTracksRequestControllerRef.current?.abort();
+    popularTracksRequestControllerRef.current = null;
+    popularTracksRequestIdRef.current += 1;
+  }, []);
 
-      if (uniquePlaceIds.length === 0 || mapModeRef.current !== 'popular') {
-        return;
+  /** 선택한 장소의 음악이나 겹친 핀 선택 목록을 같은 시트에 연다. */
+  const openPopularTracksSheet = useCallback(
+    (selection: PopularMapSelection, invokingButton?: HTMLButtonElement) => {
+      if (mapModeRef.current !== 'popular') return;
+
+      if ('placeIds' in selection) {
+        const placeIds = [...new Set(selection.placeIds)];
+        if (placeIds.length === 0) return;
+        selection = { placeIds };
       }
 
       if (isPlaylistVisible) {
-        pendingMapSheetRef.current = { mapMode: 'popular', placeIds: uniquePlaceIds };
+        pendingMapSheetRef.current = { mapMode: 'popular', selection, invokingButton };
         onClosePlaylist();
         return;
       }
 
       closeMyLocksSheetRef.current();
-      setSelectedPopularPlaceIds(uniquePlaceIds);
+      popularTracksInvokerRef.current = invokingButton ?? null;
+      setPopularTracksSelection(selection);
       setPopularTracksResult(null);
       setIsPopularTracksSheetVisible(true);
       requestAnimationFrame(() => setIsPopularTracksSheetOpen(true));
-      void loadPopularTracks(uniquePlaceIds);
+      if ('choices' in selection) {
+        cancelPopularTracksRequest();
+      } else {
+        void loadPopularTracks(selection);
+      }
     },
-    [isPlaylistVisible, loadPopularTracks, onClosePlaylist],
+    [cancelPopularTracksRequest, isPlaylistVisible, loadPopularTracks, onClosePlaylist],
   );
 
   useEffect(() => {
@@ -463,20 +529,17 @@ export function HomeMap({
     if (pendingSheet.mapMode === 'mine') {
       openMyLocksSheet(pendingSheet.placeIds);
     } else {
-      openPopularTracksSheet(pendingSheet.placeIds);
+      openPopularTracksSheet(pendingSheet.selection, pendingSheet.invokingButton);
     }
   }, [isPlaylistVisible, openMyLocksSheet, openPopularTracksSheet]);
 
   const closePopularTracksSheet = useCallback(() => {
-    popularTracksRequestControllerRef.current?.abort();
-    popularTracksRequestControllerRef.current = null;
-    popularTracksRequestIdRef.current += 1;
+    cancelPopularTracksRequest();
     setIsPopularTracksSheetOpen(false);
     clearMapSelectionRef.current();
-    setSelectedPopularPlaceIds([]);
     setPopularTracksResult(null);
     setPopularTracksLoadState('loading');
-  }, []);
+  }, [cancelPopularTracksRequest]);
 
   useEffect(() => {
     const mapElement = mapContainerRef.current;
@@ -488,6 +551,7 @@ export function HomeMap({
     const mapContainer: HTMLElement = mapElement;
     let isMounted = true;
     let markers: KakaoMarker[] = [];
+    let serverClusterPins: ServerClusterPin[] = [];
     let markerClusterer: KakaoMarkerClusterer | undefined;
     let activeRequestController: AbortController | undefined;
     let resizeObserver: ReturnType<typeof observeMapResize> | undefined;
@@ -526,6 +590,8 @@ export function HomeMap({
       markerSelectedImages.clear();
       markers.forEach((marker) => marker.setMap(null));
       markers = [];
+      serverClusterPins.forEach(({ overlay }) => overlay.setMap(null));
+      serverClusterPins = [];
     }
 
     /** 현재 Marker 또는 Cluster의 강조 표시를 하나만 유지한다. */
@@ -575,6 +641,7 @@ export function HomeMap({
 
         const center = new kakao.maps.LatLng(initialCenter.latitude, initialCenter.longitude);
         const map = new kakao.maps.Map(mapContainer, { center, level: 5 });
+        const clusterPinBackground = createClusterPinBackground();
         const currentMarkerClusterer = new kakao.maps.MarkerClusterer({
           map,
           averageCenter: true,
@@ -584,7 +651,7 @@ export function HomeMap({
             {
               width: '42px',
               height: '52px',
-              background: createClusterPinBackground(),
+              background: clusterPinBackground,
               borderRadius: '0',
               border: '0',
               boxShadow: 'none',
@@ -646,13 +713,33 @@ export function HomeMap({
             neLng: northeast.getLng(),
           };
 
+          const clusterLevel =
+            requestedMode === 'popular' && import.meta.env.VITE_MAP_SERVER_CLUSTERING === 'true'
+              ? Math.min(map.getLevel(), MAX_SERVER_CLUSTER_LEVEL)
+              : 0;
+
           setMarkersLoadState('loading');
 
           try {
-            const mapMarkers =
-              requestedMode === 'popular'
-                ? await getPopularMarkers(mapBounds, requestController.signal)
-                : await getMyMarkers(mapBounds, fetchAuthenticatedJson, requestController.signal);
+            const result =
+              clusterLevel >= MIN_SERVER_CLUSTER_LEVEL
+                ? {
+                    clusters: await getPopularClusters(
+                      mapBounds,
+                      clusterLevel,
+                      requestController.signal,
+                    ),
+                  }
+                : {
+                    markers:
+                      requestedMode === 'popular'
+                        ? await getPopularMarkers(mapBounds, requestController.signal)
+                        : await getMyMarkers(
+                            mapBounds,
+                            fetchAuthenticatedJson,
+                            requestController.signal,
+                          ),
+                  };
 
             if (
               !isMounted ||
@@ -666,6 +753,61 @@ export function HomeMap({
             const selectedPlaceId = selectedMarker ? markerPlaceIds.get(selectedMarker) : undefined;
             if (preserveSelection) removeMapMarkers(true);
 
+            if (result.clusters) {
+              for (const cluster of result.clusters) {
+                const button = document.createElement('button');
+                const label = `장소 ${cluster.placeCount}곳, 자물쇠 ${cluster.recordsCount}개`;
+                button.type = 'button';
+                button.className = 'home-map-server-cluster';
+                button.style.background = clusterPinBackground;
+                button.textContent = String(cluster.placeCount);
+                button.setAttribute('aria-label', label);
+
+                const overlay = new kakao.maps.CustomOverlay({
+                  map,
+                  position: new kakao.maps.LatLng(cluster.latitude, cluster.longitude),
+                  content: button,
+                  clickable: true,
+                  zIndex: 1,
+                });
+                const pin: ServerClusterPin = {
+                  overlay,
+                  button,
+                  label,
+                  // 화면이 바뀌어도 해당 핀을 집계한 bounds와 셀을 사용한다.
+                  selection: {
+                    cell: { ...mapBounds, clusterLevel, row: cluster.row, column: cluster.column },
+                    placeCount: cluster.placeCount,
+                  },
+                };
+                serverClusterPins.push(pin);
+
+                const handleClick = (event: MouseEvent) => {
+                  clearMapSelection();
+                  // 키보드로 초점을 옮긴 경우 해당 핀이 이미 명확하게 선택되어 있다.
+                  const choices =
+                    event.detail > 0 ? getOverlappingClusterChoices(pin, serverClusterPins) : [];
+                  openPopularTracksSheetRef.current(
+                    choices.length > 0 ? { choices } : pin.selection,
+                    button,
+                  );
+                };
+                const raiseFocusedPin = () => overlay.setZIndex(2);
+                const resetPinLayer = () => overlay.setZIndex(1);
+                button.addEventListener('click', handleClick);
+                button.addEventListener('focus', raiseFocusedPin);
+                button.addEventListener('blur', resetPinLayer);
+                removeMarkerClickListeners.push(() => {
+                  button.removeEventListener('click', handleClick);
+                  button.removeEventListener('focus', raiseFocusedPin);
+                  button.removeEventListener('blur', resetPinLayer);
+                });
+              }
+              setMarkersLoadState(result.clusters.length === 0 ? 'empty' : 'ready');
+              return;
+            }
+
+            const mapMarkers = result.markers;
             markers = mapMarkers.map((marker) => {
               const myRecordsCount = 'myRecordsCount' in marker ? marker.myRecordsCount : 1;
               const markerImage =
@@ -694,7 +836,7 @@ export function HomeMap({
               const handleMarkerClick = () => {
                 if (mapModeRef.current === 'popular') {
                   clearMapSelection();
-                  openPopularTracksSheetRef.current([marker.placeId]);
+                  openPopularTracksSheetRef.current({ placeIds: [marker.placeId] });
                   return;
                 }
 
@@ -748,7 +890,7 @@ export function HomeMap({
 
           if (mapModeRef.current === 'popular') {
             clearMapSelection();
-            openPopularTracksSheetRef.current(placeIds);
+            openPopularTracksSheetRef.current({ placeIds });
             return;
           }
 
@@ -896,12 +1038,31 @@ export function HomeMap({
     }
   }
 
+  /** 시트를 닫으면 호출한 핀으로 돌아가고 화면에서 사라졌으면 현재 모드 버튼으로 돌아간다. */
   function finishClosingPopularTracksSheet() {
-    if (!isPopularTracksSheetOpen) {
-      setIsPopularTracksSheetVisible(false);
+    if (isPopularTracksSheetOpen) return;
+
+    setIsPopularTracksSheetVisible(false);
+    setPopularTracksSelection(null);
+    const invokingButton = popularTracksInvokerRef.current;
+    popularTracksInvokerRef.current = null;
+    if (invokingButton?.isConnected) {
+      invokingButton.focus();
+    } else {
       (mapMode === 'popular' ? popularModeButtonRef : mineModeButtonRef).current?.focus();
     }
   }
+
+  const selectedPopularPlaceCount =
+    popularTracksSelection === null || 'choices' in popularTracksSelection
+      ? 0
+      : 'cell' in popularTracksSelection
+        ? popularTracksSelection.placeCount
+        : popularTracksSelection.placeIds.length;
+  const clusterChoices =
+    popularTracksSelection && 'choices' in popularTracksSelection
+      ? popularTracksSelection.choices
+      : undefined;
 
   return (
     <section className="home-map-section" aria-label="자물쇠 지도">
@@ -1038,12 +1199,18 @@ export function HomeMap({
         {isPopularTracksSheetVisible ? (
           <PopularTracksSheet
             isOpen={isPopularTracksSheetOpen}
-            placeCount={selectedPopularPlaceIds.length}
+            placeCount={selectedPopularPlaceCount}
             result={popularTracksResult}
             loadState={popularTracksLoadState}
+            clusterChoices={clusterChoices?.map(({ label, selection }) => ({
+              key: `${selection.cell.row}:${selection.cell.column}`,
+              label,
+              onSelect: () =>
+                openPopularTracksSheet(selection, popularTracksInvokerRef.current ?? undefined),
+            }))}
             onRetry={() => {
-              if (selectedPopularPlaceIds.length > 0) {
-                void loadPopularTracks(selectedPopularPlaceIds);
+              if (popularTracksSelection && !('choices' in popularTracksSelection)) {
+                void loadPopularTracks(popularTracksSelection);
               }
             }}
             onClose={closePopularTracksSheet}

@@ -38,6 +38,26 @@ describe('getPopularTracks', () => {
     });
   });
 
+  it('looks up a cluster cell with its original map bounds using the same CSRF flow', async () => {
+    const signal = new AbortController().signal;
+
+    await expect(
+      getPopularTracks(
+        { swLat: 37, swLng: 127, neLat: 38, neLng: 128, clusterLevel: 7, row: 12, column: 34 },
+        signal,
+      ),
+    ).resolves.toMatchObject({ recordCount: 3 });
+
+    expect(getCsrfToken).toHaveBeenCalledOnce();
+    expect(fetchJson).toHaveBeenCalledWith('/places/popular-tracks/search?cluster=true', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': 'csrf-token' },
+      body: '{"swLat":37,"swLng":127,"neLat":38,"neLng":128,"clusterLevel":7,"row":12,"column":34}',
+      signal,
+    });
+  });
+
   it('accepts an empty result as a normal response', async () => {
     vi.mocked(fetchJson).mockResolvedValueOnce({
       message: '인기 음악 조회 성공',

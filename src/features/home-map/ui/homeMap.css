@@ -109,6 +109,25 @@
   color: var(--mulo-ink-900);
 }
 
+.home-map-server-cluster {
+  display: block;
+  width: 42px;
+  height: 52px;
+  padding: 0 0 15px;
+  border: 0;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 37px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.home-map-server-cluster:focus-visible {
+  outline: 2px solid #7a5cbe;
+  outline-offset: 2px;
+}
+
 .home-map-selected-cluster-halo {
   display: block;
   width: 54px;

@@ -1,5 +1,6 @@
 import { getCsrfToken } from '../../../shared/api/csrf';
 import { fetchJson } from '../../../shared/api/fetchJson';
+import type { PopularClusterCell } from './getPopularMarkers';
 
 export type PopularTrack = {
   rank: number;
@@ -20,24 +21,31 @@ type PopularTracksResponse = {
   data: PopularTracksResult;
 };
 
-/** 선택한 인기 Place들의 최근 7일 음악 집계를 public API로 조회한다. */
+/** 선택한 장소 목록 또는 서버 격자의 최근 7일 음악 집계를 조회한다. */
 export async function getPopularTracks(
-  placeIds: number[],
+  selection: number[] | PopularClusterCell,
   signal: AbortSignal,
 ): Promise<PopularTracksResult> {
-  if (placeIds.length === 0 || placeIds.some((placeId) => !isPositiveInteger(placeId))) {
+  const isPlaceSelection = Array.isArray(selection);
+  if (
+    isPlaceSelection &&
+    (selection.length === 0 || selection.some((placeId) => !isPositiveInteger(placeId)))
+  ) {
     throw new Error('하나 이상의 올바른 장소 ID가 필요합니다.');
   }
 
   const csrfToken = await getCsrfToken();
-  const response = await fetchJson<unknown>('/places/popular-tracks/search', {
+  const path = isPlaceSelection
+    ? '/places/popular-tracks/search'
+    : '/places/popular-tracks/search?cluster=true';
+  const response = await fetchJson<unknown>(path, {
     method: 'POST',
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       'X-XSRF-TOKEN': csrfToken,
     },
-    body: JSON.stringify({ placeIds }),
+    body: JSON.stringify(isPlaceSelection ? { placeIds: selection } : selection),
     signal,
   });
 
